@@ -1,0 +1,305 @@
+# SentryWall Pro: joins public lists of dangerous sites and known malware four times a day
+# and puts the result into the branch "data", where the app fetches it.
+name: Update lists
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: lists
+
+jobs:
+  lists:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Get what is there
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --quiet --depth 1 --branch data "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" out || mkdir out
+          rm -rf out/.git
+
+      - name: Write the program
+        run: |
+          cat > build.py <<'PY'
+          #!/usr/bin/env python3
+          """Joins public lists of dangerous sites and of known malware into small files that the SentryWall Pro app downloads.
+
+              python3 build.py OUT        OUT holds the files of the last run and gets the new ones
+
+          A list is kept as sorted 64-bit fingerprints, 8 bytes for each site or file. To keep downloads small there is one big "base"
+          file, which changes about once a week, and a small "delta" file with what came and went since then.
+          version.json names the files, their sizes and their SHA-256 sums.
+          Nothing about any user is in here, and the app sends nothing to this place.
+          """
+          import csv, gzip, hashlib, io, json, os, re, struct, sys, tarfile, time, urllib.error, urllib.request, zipfile
+
+          RAW = "https://raw.githubusercontent.com/"
+          WEEK = 7 * 86_400_000
+          MASK = (1 << 64) - 1
+          BASE_MAGIC, DELTA_MAGIC = 0x53575431, 0x53574431
+
+          # name: addresses. Every list under one name counts as one opinion.
+          SITES = {
+              "romainmarcoux": [RAW + f"romainmarcoux/malicious-domains/main/full-domains-{p}.txt" for p in ("aa", "ab", "ac", "ad", "ae", "af")],
+              "phishdestroy": [RAW + "phishdestroy/destroylist/main/list.txt"],
+              "phishing-filter": [RAW + "curbengh/phishing-filter/gh-pages/phishing-filter-domains.txt"],
+              "urlhaus-filter": [RAW + "curbengh/urlhaus-filter/gh-pages/urlhaus-filter-domains-online.txt"],
+              "shadowwhisperer": [RAW + "ShadowWhisperer/BlockLists/master/Lists/Scam", RAW + "ShadowWhisperer/BlockLists/master/Lists/Malware"],
+              "gaso": [RAW + "elliotwutingfeng/GlobalAntiScamOrg-blocklist/main/global-anti-scam-org-scam-urls-pihole.txt"],
+              "durablenapkin": [RAW + "durablenapkin/scamblocklist/master/hosts.txt"],
+              "blocklistproject": [RAW + "blocklistproject/Lists/master/scam.txt"],
+              "echap": [RAW + "AssoEchap/stalkerware-indicators/master/generated/hosts"],
+              "metamask": [RAW + "MetaMask/eth-phishing-detect/main/src/config.json"],
+              "polkadot": [RAW + "polkadot-js/phishing/master/all.json"],
+              "hagezi": [RAW + "hagezi/dns-blocklists/main/wildcard/tif-onlydomains.txt", RAW + "hagezi/dns-blocklists/main/wildcard/fake-onlydomains.txt"],
+              "jarelllama": [RAW + "jarelllama/Scam-Blocklist/main/lists/wildcard_domains/scams.txt"],
+          }
+          # How often sites are visited (Chrome UX Report, CC BY 4.0). A much visited site that only one list names is nearly always a mistake of that list.
+          VISITED = RAW + "zakird/crux-top-lists/main/data/global/current.csv.gz"
+          VISITED_RANK = 100_000
+          # The names in this list are about spying apps, some of them much visited; they stay.
+          ALWAYS = {"echap"}
+
+          HASHES = [RAW + f"romainmarcoux/malicious-hash/main/full-hash-sha256-{p}.txt" for p in ("aa", "ab", "ac", "ad", "ae", "af")]
+          MORE_HASHES = [RAW + "Neo23x0/signature-base/master/iocs/hash-iocs.txt", RAW + "AssoEchap/stalkerware-indicators/master/samples.csv"]
+          ESET = "https://codeload.github.com/eset/malware-ioc/tar.gz/refs/heads/master"
+          # The full list of MalwareBazaar needs a free key from https://auth.abuse.ch, kept as the secret ABUSE_CH_KEY of this repository.
+          BAZAAR = "https://mb-api.abuse.ch/v2/files/exports/{key}/sha256_full.txt.zip"
+          # Harmless files that such lists sometimes hold: the empty file, one byte, one line break.
+          HARMLESS = {hashlib.sha256(b).digest() for b in (b"", b"\0", b"\n", b"\r\n", b"0", b"1", b" ")}
+
+          IP = re.compile(r"^[0-9.]+$|:")
+          SHA256 = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+
+
+          def get(url, limit=400_000_000, tries=3):
+              """The content of an address, or None if it is gone (404)."""
+              for n in range(tries):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "sentrywall-data"}), timeout=120) as r:
+                          data = r.read(limit + 1)
+                          if len(data) > limit:
+                              raise IOError("too large")
+                          return data
+                  except urllib.error.HTTPError as e:
+                      if e.code == 404:
+                          return None
+                      if n == tries - 1:
+                          raise
+                  except (OSError, IOError):
+                      if n == tries - 1:
+                          raise
+                  time.sleep(10 * (n + 1))
+
+
+          def fingerprint(s):
+              """The same as in the app's core/Threats.kt."""
+              h = 0xCBF29CE484222325
+              for c in s:
+                  h = ((h ^ ord(c)) * 0x100000001B3) & MASK
+              h = ((h ^ (h >> 32)) * 0x9E3779B97F4A7C15) & MASK
+              return h ^ (h >> 29)
+
+
+          def signed(p):
+              return p - (1 << 64) if p >= 1 << 63 else p
+
+
+          def names(data, url):
+              if url.endswith(".json"):
+                  j = json.loads(data)
+                  rows = j.get("blacklist") or j.get("deny") or []
+              else:
+                  rows = (l.split("#")[0].strip().split(" ")[-1] for l in data.decode("utf-8", "replace").splitlines())
+              for d in rows:
+                  d = d.lower().strip(".")
+                  if 4 <= len(d) <= 253 and "." in d and "/" not in d and not IP.search(d) and all(ord(c) < 0x10000 for c in d):
+                      yield d
+
+
+          def sites():
+              seen, counts, missing = {}, {}, []
+              for i, (name, urls) in enumerate(SITES.items()):
+                  mine = set()
+                  for k, url in enumerate(urls):
+                      data = get(url)
+                      if data is None:
+                          if name != "romainmarcoux" or k == 0:
+                              missing.append(url)
+                          if name == "romainmarcoux":
+                              break
+                          continue
+                      mine.update(names(data, url))
+                  counts[name] = len(mine)
+                  for d in mine:
+                      seen[d] = seen.get(d, 0) | 1 << i
+              keep_bits = sum(1 << i for i, n in enumerate(SITES) if n in ALWAYS)
+              dropped = 0
+              data = get(VISITED)
+              for line in gzip.decompress(data).decode().splitlines()[1:] if data else []:
+                  origin, rank = line.rsplit(",", 1)
+                  if int(rank) > VISITED_RANK:
+                      continue
+                  host = origin.split("://")[1].split(":")[0]
+                  for d in {host, host.removeprefix("www."), "www." + host}:
+                      bits = seen.get(d, 0)
+                      if bits and not bits & keep_bits and bits & (bits - 1) == 0:
+                          del seen[d]
+                          dropped += 1
+              print("sites:", counts, "dropped as mistakes:", dropped, "gone:", missing)
+              return {signed(fingerprint(d)) for d in seen}
+
+
+          def files():
+              found, counts = set(), {}
+
+              def add(name, text):
+                  new = {bytes.fromhex(h) for h in SHA256.findall(text)} - HARMLESS
+                  counts[name] = counts.get(name, 0) + len(new)
+                  found.update(new)
+
+              for url in HASHES:
+                  data = get(url)
+                  if data is None:
+                      break
+                  add("romainmarcoux", data.decode("ascii", "replace"))
+              for url in MORE_HASHES:
+                  data = get(url)
+                  if data:
+                      add(url.split("/")[4], data.decode("utf-8", "replace"))
+              data = get(ESET)
+              if data:
+                  with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+                      for m in t:
+                          if m.isfile() and m.size < 5_000_000 and m.name.rsplit("/", 1)[-1].lower().startswith(("samples", "readme")):
+                              add("eset", t.extractfile(m).read().decode("utf-8", "replace"))
+              key = os.environ.get("ABUSE_CH_KEY", "").strip()
+              if key:
+                  try:
+                      data = get(BAZAAR.format(key=key), tries=2)
+                      if data and data[:2] == b"PK":
+                          with zipfile.ZipFile(io.BytesIO(data)) as z:
+                              data = b"\n".join(z.read(n) for n in z.namelist())
+                      if data:
+                          add("malwarebazaar", data.decode("ascii", "replace"))
+                  except Exception as e:  # never print the address: it holds the key
+                      print("MalwareBazaar did not answer:", type(e).__name__)
+              print("files:", counts)
+              return {struct.unpack(">q", h[:8])[0] for h in found}
+
+
+          def write(path, magic, date, *parts):
+              with open(path, "wb") as f:
+                  f.write(struct.pack(">iq", magic, date))
+                  for p in parts:
+                      f.write(struct.pack(">i", len(p)))
+                  for p in parts:
+                      f.write(struct.pack(f">{len(p)}q", *p))
+
+
+          def read_base(path):
+              data = open(path, "rb").read()
+              magic, date, n = struct.unpack(">iqi", data[:16])
+              if magic != BASE_MAGIC or len(data) != 16 + 8 * n:
+                  raise ValueError("damaged")
+              return date, set(struct.unpack(f">{n}q", data[16:]))
+
+
+          def entry(out, name):
+              data = open(os.path.join(out, name), "rb").read()
+              return {"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+          def publish(out, kind, now, fresh, old, least):
+              """Writes the delta, or a new base if the old one is a week old or too different. Returns what version.json says about it."""
+              if len(fresh) < least:
+                  raise SystemExit(f"{kind}: only {len(fresh)} entries. Something is wrong, so nothing is published.")
+              base = None
+              if old:
+                  try:
+                      date, prints = read_base(os.path.join(out, old["base"]["name"]))
+                      if now - date < WEEK:
+                          add, gone = fresh - prints, prints - fresh
+                          if len(add) + len(gone) < 200_000 + len(prints) // 10:
+                              base = (old["base"]["name"], date, add, gone)
+                  except (OSError, ValueError, KeyError, struct.error):
+                      pass
+              if base is None:
+                  name = f"{kind}-{now}.bin"
+                  write(os.path.join(out, name), BASE_MAGIC, now, sorted(fresh))
+                  base = (name, now, set(), set())
+              name, date, add, gone = base
+              # The delta says to which base it belongs: its date is that of the base.
+              write(os.path.join(out, kind + ".delta"), DELTA_MAGIC, date, sorted(add), sorted(gone))
+              print(f"{kind}: {len(fresh)} entries, {len(add)} new and {len(gone)} gone since the base of {time.strftime('%Y-%m-%d', time.gmtime(date / 1000))}")
+              return {"count": len(fresh), "base": entry(out, name), "delta": entry(out, kind + ".delta")}
+
+
+          def main(out):
+              os.makedirs(out, exist_ok=True)
+              now = int(time.time() * 1000)
+              try:
+                  old = json.load(open(os.path.join(out, "version.json")))
+              except (OSError, ValueError):
+                  old = {}
+              new = {"format": 1, "made": now, "sites": publish(out, "sites", now, sites(), old.get("sites"), 500_000), "files": publish(out, "files", now, files(), old.get("files"), 50_000)}
+              with open(os.path.join(out, "version.json"), "w") as f:
+                  json.dump(new, f, indent=1)
+              used = {new[k][p]["name"] for k in ("sites", "files") for p in ("base", "delta")} | {"version.json", "LICENSE", "README.md"}
+              for n in os.listdir(out):
+                  if n not in used and os.path.isfile(os.path.join(out, n)):
+                      os.remove(os.path.join(out, n))
+
+
+          if __name__ == "__main__":
+              main(sys.argv[1])
+          PY
+
+      - name: Fetch and join the lists
+        env:
+          ABUSE_CH_KEY: ${{ secrets.ABUSE_CH_KEY }}
+        run: python3 build.py out
+
+      - name: Put it into the branch "data"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/hagezi/dns-blocklists/main/LICENSE -o out/LICENSE
+          cat > out/README.md <<'TXT'
+          # Lists for SentryWall Pro
+
+          Fingerprints of dangerous sites and of known malware, joined from the public lists below. No data about any person is in here.
+          The joined lists may be used under the GNU General Public License v3 (see LICENSE). The program that makes them is
+          `.github/workflows/update.yml` in the branch `main`.
+
+          Sites: HaGeZi DNS Blocklists (GPL-3.0), jarelllama Scam-Blocklist (GPL-3.0), PhishDestroy (MIT), romainmarcoux
+          malicious-domains (MIT), MetaMask eth-phishing-detect (DBAD), polkadot-js phishing (Apache-2.0), phishing-filter and
+          urlhaus-filter by Ming Di Leom (CC0), ShadowWhisperer (Unlicense), The Block List Project (Unlicense), Global Anti-Scam Org
+          list by Wu Tingfeng (BSD-3-Clause), DurableNapkin (MIT), Echap stalkerware-indicators (CC BY 4.0).
+          Files: romainmarcoux malicious-hash (MIT), ESET malware-ioc (BSD-2-Clause), Neo23x0 signature-base (DRL 1.1),
+          Echap stalkerware-indicators (CC BY 4.0), MalwareBazaar by abuse.ch.
+          Mistakes are filtered out with the Chrome UX Report (CC BY 4.0), as kept by zakird/crux-top-lists.
+          TXT
+          cd out
+          git init --quiet --initial-branch=data
+          git config user.name "lists"
+          git config user.email "lists@users.noreply.github.com"
+          git add -A
+          git commit --quiet -m "Lists of $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push --quiet --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
+
+      - name: Stay switched on
+        # GitHub switches off timed programs of a repository in which nothing happened for 60 days.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/update.yml/enable" || true
